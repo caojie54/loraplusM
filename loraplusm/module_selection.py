@@ -167,7 +167,7 @@ class CompensationModuleManager:
                 base_layer.bias.grad = None
 
     def select_random(self, step: int, reason: str) -> List[str]:
-        selected = self._choose_by_budget(self.candidates)
+        selected = self._choose_random_by_budget()
         self.apply_selection([candidate.name for candidate in selected], step=step, reason=reason)
         return self.selected_names
 
@@ -177,7 +177,7 @@ class CompensationModuleManager:
             key=lambda candidate: scores.get(candidate.name, float("-inf")),
             reverse=True,
         )
-        selected = self._choose_by_budget(ranked)
+        selected = self._choose_ranked_by_budget(ranked)
         self.apply_selection([candidate.name for candidate in selected], step=step, reason="alpha")
         if self.selection_records:
             self.selection_records[-1]["scores"] = {
@@ -186,7 +186,20 @@ class CompensationModuleManager:
             self._append_history(self.selection_records[-1])
         return self.selected_names
 
-    def _choose_by_budget(self, ranked_candidates: Sequence[CandidateModule]) -> List[CandidateModule]:
+    def _choose_random_by_budget(self) -> List[CandidateModule]:
+        """Uniformly sample compensation modules for the random baselines."""
+        if not self.candidates:
+            return []
+        if self.top_k > 0:
+            sample_size = min(self.top_k, len(self.candidates))
+            return self.rng.sample(self.candidates, sample_size)
+
+        shuffled_candidates = list(self.candidates)
+        self.rng.shuffle(shuffled_candidates)
+        return self._choose_ranked_by_budget(shuffled_candidates)
+
+    def _choose_ranked_by_budget(self, ranked_candidates: Sequence[CandidateModule]) -> List[CandidateModule]:
+        """Take the best-ranked modules under either a count or parameter budget."""
         if not ranked_candidates:
             return []
         if self.top_k > 0:
