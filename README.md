@@ -1,37 +1,35 @@
 # loraplusM
 
-This directory implements LoRA plus compensation-module training for commonsense170k.
+This project now implements parallel LoRA + selected-module training.
 
-Methods:
+Supported methods:
 
-- `lora`: official PEFT LoRA baseline.
-- `static_random`: LoRA plus a fixed random set of original full-rank modules.
-- `dynamic_random`: LoRA plus a random module set resampled every `selection_interval` optimizer steps.
-- `alpha`: LoRA plus modules selected by a LoRA-only probe backward pass. The default alpha score uses normalized LoRA gradient pressure to find modules where the current adapter receives the largest update demand.
+- `lora`: PEFT LoRA only.
+- `static_random`: sample one random set of base modules once, using a parameter budget of `compensation_ratio * total_model_params`, then train that fixed set for the full run.
+- `dynamic_random`: resample the base-module set every `selection_interval` optimizer steps.
 
-The implemented research path is the synchronous scheme: at each selection boundary, the current micro-batch is first used for one extra LoRA-only probe backward pass, then the selected original modules are trained together with LoRA for the next interval. The sequential two-pass scheme is not the default because it doubles training over each n-batch group.
+The ratio denominator is the full LLM parameter count, not the sum of candidate module parameters.
 
-The code only writes inside this directory. It reads the CoMoL datasets by absolute path in the provided scripts.
+During module training, LoRA remains active in the forward pass, but the LoRA weights attached to the currently selected full-rank modules are frozen. LoRA weights on non-selected modules continue training. LoRA and module weights are updated from the same backward pass with separate optimizers and separate learning rates:
 
-## Quick Commands
+- `--learning_rate`: LoRA optimizer LR.
+- `--module_learning_rate`: selected-module optimizer LR.
+- `--lora_optimizer_dtype bf16|fp32`: normal AdamW on low-precision params or fp32 shadow AdamW for LoRA.
+- `--module_optimizer_dtype bf16|fp32`: normal AdamW on low-precision params or fp32 shadow AdamW for selected modules.
 
-Run one single-GPU experiment on the cluster:
+`dynamic_random` rebuilds the module optimizer at every block boundary. The implementation also rebuilds the module optimizer when starting a new block for static runs, while reusing the same selected module names.
 
-```bash
-cd /mnt/petrelfs/caojie1/projects/loraplusM
-METHOD=alpha srun -p sciverse_agent --job-name=test_df --ntasks-per-node=1 --cpus-per-task=24 --gres=gpu:1 bash task.sh
-```
-
-Run the three requested baselines sequentially:
-
-```bash
-cd /mnt/petrelfs/caojie1/projects/loraplusM
-srun -p sciverse_agent --job-name=test_df --ntasks-per-node=1 --cpus-per-task=24 --gres=gpu:1 bash exps/commonsense170k/run_baselines.sh
-```
-
-Outputs contain:
+Natural reasoning 20k training, test, and evaluation are available through `task_natural_reasoning.sh`. Outputs include:
 
 - `adapter/`: PEFT LoRA adapter.
-- `merged/`: full model after `merge_and_unload()`, including compensation-module weight updates.
-- `selection_history.jsonl`: selected compensation modules per interval.
-- `predictions/` and `acc_score.jsonl` after evaluation.
+- `merged/`: full model after merging LoRA into the updated base model.
+- `selection_history.jsonl`: selected modules per block.
+- `train_log.jsonl`, `train_metrics.json`, `trainable_params.json`: training logs and trainable-parameter accounting.
+- `predictions/` and `natural_reasoning_acc_score.jsonl` after evaluation.
+
+Example:
+
+```bash
+cd /mnt/petrelfs/caojie1/projects/loraplusM
+METHOD=dynamic_random RANK=1 COMP_RATIO=0.02 SELECTION_INTERVAL=50 NUM_TRAIN_EPOCHS=2 bash task_natural_reasoning.sh
+```

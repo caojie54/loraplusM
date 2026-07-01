@@ -1,4 +1,4 @@
-"""Fine-tune LoRA with optional dynamic full-rank compensation modules."""
+"""Fine-tune LoRA with optional parallel full-rank module training."""
 
 import argparse
 import json
@@ -9,11 +9,11 @@ from typing import Dict
 import torch
 import transformers
 from peft import LoraConfig, TaskType, get_peft_model
-from transformers import AutoModelForCausalLM, AutoTokenizer, DataCollatorForLanguageModeling, TrainingArguments
+from transformers import AutoModelForCausalLM, AutoTokenizer, DataCollatorForLanguageModeling
 
 from loraplusm.data import get_formatted_datasets
 from loraplusm.module_selection import CompensationModuleManager, set_lora_only_trainable
-from loraplusm.trainer import LoraPlusMTrainer
+from loraplusm.trainer import ParallelLoraPlusMTrainer
 
 
 def str2bool(v):
@@ -39,14 +39,13 @@ def build_output_dir(args) -> str:
     targets = "".join([x.split("_")[0] for x in args.target_modules])
     method_name = args.method
     if args.method != "lora":
-        if args.compensation_top_k > 0:
-            method_name += f"-top{args.compensation_top_k}"
-        else:
-            method_name += f"-ratio{args.compensation_ratio}"
-        method_name += f"-interval{args.selection_interval}"
-        if args.method == "alpha":
-            method_name += f"-{args.alpha_score}"
-    name = f"{model_name}-{method_name}-{targets}-rank{args.lora_rank}-{data_name}"
+        method_name += f"-ratio{args.compensation_ratio}-block{args.selection_interval}"
+        method_name += f"-modulelr{args.module_learning_rate:g}"
+    if args.lora_optimizer_dtype != "bf16":
+        method_name += f"-loraopt{args.lora_optimizer_dtype}"
+    if args.module_optimizer_dtype != "bf16":
+        method_name += f"-moduleopt{args.module_optimizer_dtype}"
+    name = f"{model_name}-{method_name}-{targets}-rank{args.lora_rank}-{data_name}-epoch{args.num_train_epochs:g}"
     if args.seed != 0:
         name += f"-seed{args.seed}"
     return os.path.join(args.output_dir, sanitize_name(name))
@@ -54,19 +53,19 @@ def build_output_dir(args) -> str:
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="LoRA plus compensation-module fine-tuning.",
+        description="Parallel LoRA plus compensation-module fine-tuning.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--model_path", type=str, default="meta-llama/Llama-3.1-8B")
     parser.add_argument("--data_path", type=str, default="/mnt/petrelfs/caojie1/projects/CoMoL/datasets/commonsense170k")
-    parser.add_argument("--output_dir", type=str, default="outputs/commonsense170k")
+    parser.add_argument("--output_dir", type=str, default="/mnt/dhwfile/raise/user/caojie/loraplusM/outputs/commonsense170k")
     parser.add_argument("--run_name", type=str, default=None)
     parser.add_argument(
         "--method",
         type=str,
-        default="lora",
-        choices=["lora", "static_random", "dynamic_random", "alpha"],
-        help="Training method/baseline.",
+        default="static_random",
+        choices=["lora", "static_random", "dynamic_random"],
+        help="lora skips module training; random modes train selected base modules in parallel with non-selected LoRA weights.",
     )
     parser.add_argument("--target_modules", type=str, nargs="+", default=["q_proj", "v_proj"])
     parser.add_argument("--lora_rank", type=int, default=32)
@@ -76,36 +75,47 @@ def parse_args():
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
     parser.add_argument("--num_train_epochs", type=float, default=1.0)
-    parser.add_argument("--learning_rate", type=float, default=1e-4)
-    parser.add_argument("--lr_scheduler_type", type=str, default="constant_with_warmup")
+    parser.add_argument("--learning_rate", type=float, default=1e-4, help="LoRA optimizer learning rate.")
+    parser.add_argument("--module_learning_rate", type=float, default=1e-5, help="Selected-module optimizer learning rate.")
+    parser.add_argument(
+        "--lr_scheduler_type",
+        type=str,
+        default="constant_with_warmup",
+        choices=["constant", "constant_with_warmup", "linear"],
+    )
     parser.add_argument("--warmup_steps", type=int, default=200)
     parser.add_argument("--weight_decay", type=float, default=0.0)
+    parser.add_argument("--max_grad_norm", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--selection_interval", type=int, default=50, help="Optimizer-step interval for dynamic selection.")
-    parser.add_argument("--compensation_top_k", type=int, default=8, help="Number of original modules to train.")
+    parser.add_argument("--selection_interval", type=int, default=50, help="Optimizer-step block size for random module selection.")
     parser.add_argument(
         "--compensation_ratio",
         type=float,
-        default=0.0,
-        help="Candidate-parameter budget used only when compensation_top_k <= 0.",
+        default=0.02,
+        help="Fraction of total LLM parameters used as the selected module parameter budget.",
     )
     parser.add_argument(
-        "--alpha_score",
+        "--lora_optimizer_dtype",
         type=str,
-        default="lora_update_ratio",
-        choices=["lora_update_ratio", "lora_grad_norm"],
-        help="Alpha strategy score computed from the LoRA-only probe backward pass.",
+        default="bf16",
+        choices=["bf16", "fp32"],
+        help="Use normal low-precision AdamW or fp32 shadow AdamW for LoRA updates.",
+    )
+    parser.add_argument(
+        "--module_optimizer_dtype",
+        type=str,
+        default="bf16",
+        choices=["bf16", "fp32"],
+        help="Use normal low-precision AdamW or fp32 shadow AdamW for selected-module updates.",
     )
     parser.add_argument("--logging_steps", type=int, default=10)
-    parser.add_argument("--eval_steps", type=int, default=600)
-    parser.add_argument("--save_strategy", type=str, default="no", choices=["no", "steps", "epoch"])
-    parser.add_argument("--save_steps", type=int, default=600)
+    parser.add_argument("--dataloader_num_workers", type=int, default=0)
     parser.add_argument("--max_train_samples", type=int, default=0)
     parser.add_argument("--max_eval_samples", type=int, default=0)
     parser.add_argument("--bf16", type=str2bool, nargs="?", const=True, default=True)
     parser.add_argument("--gradient_checkpointing", type=str2bool, nargs="?", const=True, default=False)
     parser.add_argument("--save_merged_model", type=str2bool, nargs="?", const=True, default=True)
-    parser.add_argument("--trust_remote_code", type=str2bool, nargs="?", const=True, default=False)
+    parser.add_argument("--trust_remote_code", type=str2bool, nargs="?", const=True, default=True)
     return parser.parse_args()
 
 
@@ -115,8 +125,8 @@ def configure_tokenizer(tokenizer, model_path: str) -> None:
         return
     if "llama-3" in model_path.lower():
         tokenizer.pad_token_id = 128255
-    # else:
-    #     tokenizer.pad_token = tokenizer.eos_token
+    else:
+        tokenizer.pad_token = tokenizer.eos_token
 
 
 def main():
@@ -156,6 +166,8 @@ def main():
         tokenize_text,
         batched=False,
         remove_columns=formatted_datasets["train"].column_names,
+        load_from_cache_file=False,
+        keep_in_memory=True,
     )
     print(f"Tokenized datasets: {tokenized_datasets}")
 
@@ -190,66 +202,45 @@ def main():
     history_path = os.path.join(output_dir, "selection_history.jsonl")
     if os.path.exists(history_path):
         os.remove(history_path)
+    total_model_params = sum(param.numel() for name, param in model.named_parameters() if "lora_" not in name)
     module_manager = CompensationModuleManager(
         model=model,
         target_modules=args.target_modules,
         method=args.method,
-        top_k=args.compensation_top_k,
         param_ratio=args.compensation_ratio,
+        total_model_params=total_model_params,
         seed=args.seed,
-        alpha_score=args.alpha_score,
         history_path=history_path,
     )
     module_manager.save_candidates(os.path.join(output_dir, "candidate_modules.json"))
 
-    training_args = TrainingArguments(
-        output_dir=output_dir,
-        overwrite_output_dir=True,
-        group_by_length=True,
-        remove_unused_columns=False,
-        logging_strategy="steps",
-        logging_steps=args.logging_steps,
-        eval_strategy="steps" if "validation" in tokenized_datasets else "no",
-        eval_steps=args.eval_steps,
-        save_strategy=args.save_strategy,
-        save_steps=args.save_steps,
-        optim="adamw_torch",
-        per_device_train_batch_size=args.batch_size,
-        per_device_eval_batch_size=args.batch_size,
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
-        gradient_checkpointing=args.gradient_checkpointing,
-        num_train_epochs=args.num_train_epochs,
-        learning_rate=args.learning_rate,
-        lr_scheduler_type=args.lr_scheduler_type,
-        warmup_steps=args.warmup_steps,
-        weight_decay=args.weight_decay,
-        bf16=args.bf16,
-        bf16_full_eval=args.bf16,
-        seed=args.seed,
-        data_seed=args.seed,
-        report_to=["tensorboard"],
-    )
-
-    trainer = LoraPlusMTrainer(
-        model=model,
-        tokenizer=tokenizer,
-        args=training_args,
-        data_collator=data_collator,
-        train_dataset=tokenized_datasets["train"],
-        eval_dataset=tokenized_datasets["validation"] if "validation" in tokenized_datasets else None,
-        module_manager=module_manager,
-        selection_interval=args.selection_interval,
-    )
-
     with open(os.path.join(output_dir, "loraplusm_args.json"), "w", encoding="utf-8") as f:
         json.dump(vars(args), f, ensure_ascii=False, indent=2)
-    with open(os.path.join(output_dir, "training_args.json"), "w", encoding="utf-8") as f:
-        f.write(training_args.to_json_string())
 
-    train_result = trainer.train()
-    trainer.log_metrics("train", train_result.metrics)
-    trainer.save_metrics("train", train_result.metrics)
-    trainer.save_state()
+    trainer = ParallelLoraPlusMTrainer(
+        model=model,
+        train_dataset=tokenized_datasets["train"],
+        data_collator=data_collator,
+        module_manager=module_manager,
+        output_dir=output_dir,
+        batch_size=args.batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        num_train_epochs=args.num_train_epochs,
+        learning_rate=args.learning_rate,
+        module_learning_rate=args.module_learning_rate,
+        weight_decay=args.weight_decay,
+        warmup_steps=args.warmup_steps,
+        lr_scheduler_type=args.lr_scheduler_type,
+        selection_interval=args.selection_interval,
+        logging_steps=args.logging_steps,
+        seed=args.seed,
+        bf16=args.bf16,
+        max_grad_norm=args.max_grad_norm,
+        dataloader_num_workers=args.dataloader_num_workers,
+        lora_optimizer_dtype=args.lora_optimizer_dtype,
+        module_optimizer_dtype=args.module_optimizer_dtype,
+    )
+    trainer.train()
 
     adapter_dir = os.path.join(output_dir, "adapter")
     model.save_pretrained(adapter_dir, safe_serialization=True)
@@ -267,4 +258,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
